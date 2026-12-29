@@ -1,0 +1,18 @@
+[Unit]
+Description=Brave Agent local browser service
+Documentation=https://github.com/imabee101/brave-agent
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/brave-agent serve
+Restart=always
+RestartSec=2s
+RuntimeDirectory=brave-agent
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

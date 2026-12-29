@@ -1,0 +1,36 @@
+[package]
+name = "brave-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "A local Rust CLI and MCP server for your signed-in Brave browser on Linux"
+license = "MIT"
+repository = "https://github.com/imabee101/brave-agent"
+readme = "README.md"
+keywords = ["brave", "mcp", "browser", "automation", "cdp"]
+categories = ["command-line-utilities"]
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+futures-util = { version = "0.3", features = ["sink"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+rmcp = { version = "3.17.1", default-features = false, features = ["server", "transport-io"] }
+schemars = "1.2"
+sha2 = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "time", "net", "io-util", "sync"] }
+tokio-tungstenite = "0.30"
+toml_edit = "0.25"
+url = "2"
+
+[profile.release]
+strip = true
+lto = "thin"
+
+[profile.dev]
+debug = 1
