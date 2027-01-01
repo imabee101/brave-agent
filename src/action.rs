@@ -1,9 +1,11 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub const MAX_BATCH_STEPS: usize = 20;
 
 #[derive(Args, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -132,23 +134,233 @@ macro_rules! browser_tools {
         }
 
         impl Action {
-            pub fn tools() -> Vec<Tool> {
-                vec![$(
-                    Tool::new($name, $desc, JsonObject::new())
-                        .with_input_schema::<$args>()
-                        .with_annotations(ToolAnnotations::new().read_only($read).open_world(true))
-                ),*]
-            }
-
-            pub fn from_mcp(name: &str, arguments: JsonObject) -> Result<Self> {
+            pub fn from_op(op: &str, arguments: JsonObject) -> Result<Self> {
                 let value = Value::Object(arguments);
-                match name {
+                match op {
                     $($name => Ok(Self::$variant(serde_json::from_value(value).context(concat!("Invalid ", $name, " arguments"))?)),)*
-                    _ => bail!("Unknown Brave tool {name}"),
+                    _ => bail!("Unknown Brave operation {op}"),
                 }
             }
         }
     };
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[allow(dead_code)]
+struct InspectSchema {
+    #[schemars(description = "Read-only op: status, tabs, snapshot, wait, or screenshot")]
+    op: String,
+    #[schemars(description = "Tab ID or 'active' (required for snapshot, wait, screenshot)")]
+    tab: Option<String>,
+    #[schemars(description = "Filter text (tabs, snapshot)")]
+    filter: Option<String>,
+    #[schemars(description = "Line offset for pagination (snapshot)")]
+    offset: Option<usize>,
+    #[schemars(description = "Return interactive controls only (snapshot)")]
+    controls: Option<bool>,
+    #[schemars(description = "Text or control label to wait for (wait)")]
+    text: Option<String>,
+    #[schemars(description = "Timeout in ms, max 30000 (wait)")]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[allow(dead_code)]
+struct ActStepSchema {
+    #[schemars(
+        description = "Op: open, navigate, click, fill, type, select, press, scroll, drag, focus, close, wait, snapshot, or screenshot"
+    )]
+    op: String,
+    #[schemars(
+        description = "Tab ID, 'active', or 'last' (omitted in batch carries over previous/opened tab)"
+    )]
+    tab: Option<String>,
+    url: Option<String>,
+    foreground: Option<bool>,
+    destination: Option<String>,
+    target: Option<String>,
+    #[schemars(description = "click (default), hover, double, or right")]
+    mode: Option<String>,
+    text: Option<String>,
+    submit: Option<bool>,
+    option: Option<String>,
+    key: Option<String>,
+    direction: Option<String>,
+    pixels: Option<u32>,
+    at: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    filter: Option<String>,
+    offset: Option<usize>,
+    controls: Option<bool>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[allow(dead_code)]
+struct ActSchema {
+    #[schemars(
+        description = "Batch of sequential steps (max 20) executed in one round-trip; carries tab ID forward from open/prior steps"
+    )]
+    steps: Option<Vec<ActStepSchema>>,
+    #[schemars(
+        description = "Single-step op (when steps is omitted): open, navigate, click, fill, type, select, press, scroll, drag, focus, close"
+    )]
+    op: Option<String>,
+    tab: Option<String>,
+    url: Option<String>,
+    foreground: Option<bool>,
+    destination: Option<String>,
+    target: Option<String>,
+    mode: Option<String>,
+    text: Option<String>,
+    submit: Option<bool>,
+    option: Option<String>,
+    key: Option<String>,
+    direction: Option<String>,
+    pixels: Option<u32>,
+    at: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+pub const INSPECT_OPS: &[&str] = &["status", "tabs", "snapshot", "wait", "screenshot"];
+pub const ACT_OPS: &[&str] = &[
+    "open",
+    "navigate",
+    "click",
+    "fill",
+    "type",
+    "select",
+    "press",
+    "scroll",
+    "drag",
+    "focus",
+    "close",
+    "wait",
+    "snapshot",
+    "screenshot",
+];
+
+#[derive(Debug)]
+pub struct McpStep {
+    pub op: String,
+    pub args: JsonObject,
+}
+
+impl McpStep {
+    pub fn into_action(mut self, inherited_tab: Option<&str>) -> Result<Action> {
+        let needs_tab = !matches!(self.op.as_str(), "status" | "tabs" | "open");
+        if needs_tab {
+            let is_last = self.args.get("tab").and_then(Value::as_str) == Some("last");
+            if (!self.args.contains_key("tab") || is_last)
+                && let Some(tab) = inherited_tab
+            {
+                self.args.insert("tab".into(), Value::String(tab.into()));
+            }
+        }
+        Action::from_op(&self.op, self.args)
+    }
+}
+
+pub enum McpCall {
+    Inspect(Action),
+    Act(Vec<McpStep>),
+}
+
+impl Action {
+    pub fn tools() -> Vec<Tool> {
+        vec![
+            Tool::new(
+                "inspect",
+                "Read-only Brave inspection: op=status|tabs|snapshot|wait|screenshot. Use tabs or snapshot(tab='active') first; snapshot returns @refs for controls.",
+                JsonObject::new(),
+            )
+            .with_input_schema::<InspectSchema>()
+            .with_annotations(
+                ToolAnnotations::new()
+                    .read_only(true)
+                    .idempotent(true)
+                    .open_world(true),
+            ),
+            Tool::new(
+                "act",
+                "Mutate or run batched Brave steps in one call: pass a single op (open|navigate|click|fill|type|select|press|scroll|drag|focus|close) or steps:[...] (max 20; also accepts inline wait|snapshot|screenshot). Tab ID carries forward from open/prior steps.",
+                JsonObject::new(),
+            )
+            .with_input_schema::<ActSchema>()
+            .with_annotations(
+                ToolAnnotations::new()
+                    .read_only(false)
+                    .destructive(true)
+                    .open_world(true),
+            ),
+        ]
+    }
+
+    pub fn parse_mcp(name: &str, mut arguments: JsonObject) -> Result<McpCall> {
+        match name {
+            "inspect" => {
+                let op = arguments
+                    .remove("op")
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .context("inspect requires `op` (status|tabs|snapshot|wait|screenshot)")?;
+                ensure!(
+                    INSPECT_OPS.contains(&op.as_str()),
+                    "inspect does not support op `{op}`; use `act` for mutating operations"
+                );
+                Ok(McpCall::Inspect(Self::from_op(&op, arguments)?))
+            }
+            "act" => {
+                if let Some(steps_val) = arguments.remove("steps") {
+                    ensure!(
+                        arguments.is_empty(),
+                        "act with `steps` does not accept top-level step fields"
+                    );
+                    let arr = steps_val
+                        .as_array()
+                        .context("act `steps` must be an array of step objects")?;
+                    ensure!(!arr.is_empty(), "act `steps` cannot be empty");
+                    ensure!(
+                        arr.len() <= MAX_BATCH_STEPS,
+                        "act `steps` exceeds maximum of {MAX_BATCH_STEPS}"
+                    );
+                    let mut steps = Vec::with_capacity(arr.len());
+                    for (idx, item) in arr.iter().enumerate() {
+                        let mut obj = item
+                            .as_object()
+                            .cloned()
+                            .with_context(|| format!("step {} must be an object", idx + 1))?;
+                        let op = obj
+                            .remove("op")
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .with_context(|| format!("step {} requires `op`", idx + 1))?;
+                        ensure!(
+                            ACT_OPS.contains(&op.as_str()),
+                            "step {} has unknown op `{op}`",
+                            idx + 1
+                        );
+                        steps.push(McpStep { op, args: obj });
+                    }
+                    Ok(McpCall::Act(steps))
+                } else {
+                    let op = arguments
+                        .remove("op")
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .context("act requires `op` or `steps`")?;
+                    ensure!(
+                        ACT_OPS.contains(&op.as_str()),
+                        "act does not support op `{op}`"
+                    );
+                    Ok(McpCall::Act(vec![McpStep {
+                        op,
+                        args: arguments,
+                    }]))
+                }
+            }
+            _ => bail!("Unknown Brave tool {name}; use `inspect` or `act`"),
+        }
+    }
 }
 
 browser_tools! {
@@ -195,20 +407,107 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn catalog_and_dispatch_agree() {
-        for tool in Action::tools() {
-            assert_eq!(tool.input_schema["type"], "object");
-            let mut data = JsonObject::new();
-            if let Some(keys) = tool.input_schema.get("required").and_then(Value::as_array) {
-                for key in keys {
-                    data.insert(key.as_str().unwrap().to_string(), json!("test"));
-                }
-            }
-            Action::from_mcp(&tool.name, data).unwrap();
+    fn catalog_exposes_two_annotated_tools_and_dispatches_all_ops() {
+        let tools = Action::tools();
+        assert_eq!(tools.len(), 2);
+        let inspect = tools.iter().find(|t| t.name == "inspect").unwrap();
+        let act = tools.iter().find(|t| t.name == "act").unwrap();
+        assert_eq!(
+            inspect.annotations.as_ref().unwrap().read_only_hint,
+            Some(true)
+        );
+        assert_eq!(
+            inspect.annotations.as_ref().unwrap().idempotent_hint,
+            Some(true)
+        );
+        assert_eq!(
+            act.annotations.as_ref().unwrap().read_only_hint,
+            Some(false)
+        );
+        assert_eq!(
+            act.annotations.as_ref().unwrap().destructive_hint,
+            Some(true)
+        );
+
+        // Every inspect op
+        for args in [
+            json!({"op":"status"}),
+            json!({"op":"tabs"}),
+            json!({"op":"snapshot","tab":"active","controls":true}),
+            json!({"op":"wait","tab":"12345678","text":"ok"}),
+            json!({"op":"screenshot","tab":"active"}),
+        ] {
+            let call = Action::parse_mcp("inspect", args.as_object().unwrap().clone()).unwrap();
+            assert!(matches!(call, McpCall::Inspect(_)));
         }
-        assert!(Action::from_mcp("eval", JsonObject::new()).is_err());
+        // Mutating op rejected by inspect
         assert!(
-            Action::from_mcp("status", json!({"extra":true}).as_object().unwrap().clone()).is_err()
+            Action::parse_mcp(
+                "inspect",
+                json!({"op":"click","tab":"a","target":"b"})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+            .is_err()
+        );
+        // Every mutating op via act
+        for args in [
+            json!({"op":"open","url":"https://example.com"}),
+            json!({"op":"navigate","tab":"12345678","destination":"reload"}),
+            json!({"op":"click","tab":"12345678","target":"@1"}),
+            json!({"op":"fill","tab":"12345678","target":"@1","text":"hi"}),
+            json!({"op":"type","tab":"12345678","text":"hi"}),
+            json!({"op":"select","tab":"12345678","target":"@1","option":"a"}),
+            json!({"op":"press","tab":"12345678","key":"Enter"}),
+            json!({"op":"scroll","tab":"12345678","direction":"down"}),
+            json!({"op":"drag","tab":"12345678","from":"@1","to":"@2"}),
+            json!({"op":"focus","tab":"12345678"}),
+            json!({"op":"close","tab":"12345678"}),
+        ] {
+            let McpCall::Act(mut steps) =
+                Action::parse_mcp("act", args.as_object().unwrap().clone()).unwrap()
+            else {
+                panic!("expected act");
+            };
+            steps.pop().unwrap().into_action(None).unwrap();
+        }
+        // Batch with implicit tab carryover
+        let McpCall::Act(steps) = Action::parse_mcp(
+            "act",
+            json!({
+                "steps": [
+                    {"op":"open","url":"https://example.com"},
+                    {"op":"wait","text":"Ready"},
+                    {"op":"click","target":"@1"}
+                ]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap() else {
+            panic!("expected act batch");
+        };
+        assert_eq!(steps.len(), 3);
+        let mut iter = steps.into_iter();
+        iter.next().unwrap().into_action(None).unwrap();
+        let wait_action = iter.next().unwrap().into_action(Some("deadbeef")).unwrap();
+        assert_eq!(wait_action.tab(), Some("deadbeef"));
+        let click_action = iter.next().unwrap().into_action(Some("deadbeef")).unwrap();
+        assert_eq!(click_action.tab(), Some("deadbeef"));
+
+        // Reject unknown tool & unknown field
+        assert!(Action::parse_mcp("eval", JsonObject::new()).is_err());
+        assert!(
+            Action::parse_mcp(
+                "inspect",
+                json!({"op":"status","extra":true})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+            .is_err()
         );
     }
 }
