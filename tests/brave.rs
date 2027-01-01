@@ -154,8 +154,27 @@ impl Mcp {
         }
     }
 
-    fn tool(&mut self, name: &str, args: Value) -> Value {
+    fn raw_tool(&mut self, name: &str, args: Value) -> Value {
         self.request("tools/call", json!({"name":name,"arguments":args}))
+    }
+
+    fn raw_run(&mut self, name: &str, args: Value) -> String {
+        let result = self.raw_tool(name, args);
+        assert_ne!(
+            result["isError"], true,
+            "{name} failed with {}",
+            result["content"][0]["text"]
+        );
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+
+    fn tool(&mut self, op: &str, mut args: Value) -> Value {
+        let tool_name = match op {
+            "status" | "tabs" | "snapshot" | "wait" | "screenshot" => "inspect",
+            _ => "act",
+        };
+        args.as_object_mut().unwrap().insert("op".into(), json!(op));
+        self.raw_tool(tool_name, args)
     }
 
     fn run(&mut self, name: &str, args: Value) -> String {
@@ -357,14 +376,24 @@ fn browser_test(port: u16, live: bool, runtime: Option<&Path>) {
         assert!(status.contains("via the user service"));
     }
     let url = fixture();
-    let page = client.run("open", json!({"url":url}));
+    // Exercise batched act with implicit tab carryover (open -> wait -> click)
+    let page = client.raw_run(
+        "act",
+        json!({
+            "steps": [
+                {"op": "open", "url": url},
+                {"op": "wait", "text": "Start test", "timeout_ms": 5000},
+                {"op": "click", "target": "Start test"}
+            ]
+        }),
+    );
+    assert!(
+        page.contains("Batch steps:") && page.contains("Local test page"),
+        "{page}"
+    );
     let tab = tab_id(&page);
     let test = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         assert!(client.run("tabs", json!({"filter":url})).contains(&tab));
-        let before = client.run("snapshot", json!({"tab":tab,"controls":true}));
-        let start = reference(&before, "link Start test");
-        let clicked = client.run("click", json!({"tab":tab,"target":start}));
-        assert!(clicked.contains("Local test page"), "{clicked}");
         exercise(&mut client, &tab, port, live);
     }));
     client.run("close", json!({"tab":tab}));
@@ -379,18 +408,13 @@ fn tools_are_discoverable_without_a_browser() {
     let mut client = Mcp::connect(0);
     let list = client.request("tools/list", json!({}));
     let tools = list["tools"].as_array().unwrap();
-    for name in [
-        "open",
-        "tabs",
-        "snapshot",
-        "fill",
-        "click",
-        "screenshot",
-        "wait",
-        "close",
-    ] {
-        assert!(tools.iter().any(|t| t["name"] == name));
-    }
+    assert_eq!(tools.len(), 2);
+    let inspect = tools.iter().find(|t| t["name"] == "inspect").unwrap();
+    let act = tools.iter().find(|t| t["name"] == "act").unwrap();
+    assert_eq!(inspect["annotations"]["readOnlyHint"], true);
+    assert_eq!(inspect["annotations"]["idempotentHint"], true);
+    assert_eq!(act["annotations"]["readOnlyHint"], false);
+    assert_eq!(act["annotations"]["destructiveHint"], true);
     assert!(client.fails("status", json!({})).contains("offline"));
 }
 
